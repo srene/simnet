@@ -58,14 +58,20 @@ func (k *ipPortKey) FromNetAddr(addr net.Addr) error {
 	}
 }
 
+// addrMap is a concurrent address-to-V map keyed by ipPortKey.
+//
+// Get is on the hot path (called per packet delivery from every router
+// shard) and uses RLock so all shards can read in parallel. Set and
+// Delete take Lock — they're rare (per node add/remove), so writer
+// exclusion is cheap.
 type addrMap[V any] struct {
-	mu    sync.Mutex
+	mu    sync.RWMutex
 	nodes map[ipPortKey]V
 }
 
 func (m *addrMap[V]) Get(addr net.Addr) (V, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	var v V
 	if len(m.nodes) == 0 {
 		return v, false
@@ -137,21 +143,109 @@ func (r *PerfectRouter) RemoveNode(addr net.Addr) {
 
 var _ Router = &PerfectRouter{}
 
+// DefaultRouterBufferSize is the default capacity of each router shard's
+// packet input channel. Larger buffers absorb burst traffic from many
+// concurrent senders without backpressuring.
+const DefaultRouterBufferSize = 8192
+
+// DefaultRouterShardCount is the default number of dispatcher shards in
+// the VariableLatencyRouter. Each shard runs an independent goroutine and
+// owns a disjoint subset of destinations (keyed by dst-address hash), so
+// the per-packet routing work parallelizes across shards.
+const DefaultRouterShardCount = 16
+
 type VariableLatencyRouter struct {
 	PerfectRouter
 	LatencyFunc func(packet *Packet) time.Duration
 	CloseSignal chan struct{}
 
+	// BufferSize sets each shard's input channel capacity. If zero,
+	// DefaultRouterBufferSize is used.
+	BufferSize int
+
+	// ShardCount sets the number of dispatcher shards. If zero,
+	// DefaultRouterShardCount is used. Packets to the same destination
+	// always land on the same shard, so per-destination ordering is
+	// preserved. Order across different destinations is not guaranteed
+	// (it never was, since the single-goroutine version also delivered
+	// by per-packet latency, not arrival order).
+	ShardCount int
+
+	shards []*routerShard
+}
+
+type routerShard struct {
 	packets     chan *Packet
 	packetCount int
 	h           packetHeap
 }
 
+// ShardOccupancy returns the current occupancy of every shard's input
+// channel. The slice has length ShardCount (or DefaultRouterShardCount if
+// the field was zero at Start). Each value is in [0, BufferSize].
+//
+// Intended for monitoring: if any shard is consistently at capacity, the
+// router is the bottleneck and senders are being backpressured.
+func (r *VariableLatencyRouter) ShardOccupancy() []int {
+	out := make([]int, len(r.shards))
+	for i, s := range r.shards {
+		out[i] = len(s.packets)
+	}
+	return out
+}
+
+// ShardCapacity returns the per-shard input channel capacity.
+func (r *VariableLatencyRouter) ShardCapacity() int {
+	if len(r.shards) == 0 {
+		return 0
+	}
+	return cap(r.shards[0].packets)
+}
+
 func (r *VariableLatencyRouter) RecvPacket(p *Packet) {
+	idx := r.shardIndex(p.To)
 	select {
-	case r.packets <- p:
+	case r.shards[idx].packets <- p:
 	case <-r.CloseSignal:
 	}
+}
+
+// fnvOffset32 and fnvPrime32 are the FNV-1a 32-bit constants. We inline
+// the hash rather than depending on hash/fnv to avoid the interface
+// overhead and allocation of constructing a Hash32 per call.
+const (
+	fnvOffset32 = 2166136261
+	fnvPrime32  = 16777619
+)
+
+// shardIndex maps a destination address to a shard. Uses FNV-1a over the
+// IP bytes plus the port, which avalanches well even when IPs share a
+// prefix (e.g. simulation deployments using 10.0.X.Y). The simple
+// multiplicative hash used previously concentrated load on a few shards
+// when the high IP bytes were constant; FNV-1a spreads it uniformly.
+//
+// Packets with an unparseable destination land on shard 0; the
+// PerfectRouter will then drop them as unknown-destination.
+func (r *VariableLatencyRouter) shardIndex(addr net.Addr) int {
+	if addr == nil {
+		return 0
+	}
+	var k ipPortKey
+	if err := k.FromNetAddr(addr); err != nil {
+		return 0
+	}
+	h := uint32(fnvOffset32)
+	for i := uint8(0); i < k.ipLen; i++ {
+		h ^= uint32(k.ip[i])
+		h *= fnvPrime32
+	}
+	// Mix in port too — useful when many simulated nodes share an IP
+	// prefix and differ only in port.
+	h ^= uint32(k.port & 0xff)
+	h *= fnvPrime32
+	h ^= uint32(k.port >> 8)
+	h *= fnvPrime32
+	return int(h) % len(r.shards)
 }
 
 // wgGo is the same as Go 1.25's wg.Go. Remove this when Go 1.26 is out
@@ -164,45 +258,64 @@ func wgGo(wg *sync.WaitGroup, f func()) {
 }
 
 func (r *VariableLatencyRouter) Start(wg *sync.WaitGroup) {
-	r.packets = make(chan *Packet, 128)
+	bufSize := r.BufferSize
+	if bufSize <= 0 {
+		bufSize = DefaultRouterBufferSize
+	}
+	shardCount := r.ShardCount
+	if shardCount <= 0 {
+		shardCount = DefaultRouterShardCount
+	}
 
-	wgGo(wg, func() {
-		var nextDelivery time.Time
-		deliveryTimer := time.NewTimer(0)
-		deliveryTimer.Stop()
+	r.shards = make([]*routerShard, shardCount)
+	for i := range r.shards {
+		r.shards[i] = &routerShard{
+			packets: make(chan *Packet, bufSize),
+		}
+	}
 
-		for {
-			select {
-			case <-r.CloseSignal:
-				return
-			case p := <-r.packets:
-				r.packetCount++
-				latency := r.LatencyFunc(p)
-				deliveryTime := time.Now().Add(latency)
-				r.h.push(packetWithDeliveryTimeAndOrder{
-					Packet:       p,
-					order:        r.packetCount,
-					deliveryTime: deliveryTime,
-				})
-				if nextDelivery.IsZero() || deliveryTime.Before(nextDelivery) {
-					nextDelivery = deliveryTime
-					deliveryTimer.Reset(latency)
-				}
-			case <-deliveryTimer.C:
-				now := time.Now()
-				for len(r.h) > 0 && !r.h[0].deliveryTime.After(now) {
-					p := r.h.pop().Packet
-					r.PerfectRouter.RecvPacket(p)
-				}
-				if len(r.h) > 0 {
-					nextDelivery = r.h[0].deliveryTime
-					deliveryTimer.Reset(nextDelivery.Sub(now))
-				} else {
-					nextDelivery = time.Time{}
-				}
+	for i := range r.shards {
+		s := r.shards[i]
+		wgGo(wg, func() { r.runShard(s) })
+	}
+}
+
+func (r *VariableLatencyRouter) runShard(s *routerShard) {
+	var nextDelivery time.Time
+	deliveryTimer := time.NewTimer(0)
+	deliveryTimer.Stop()
+
+	for {
+		select {
+		case <-r.CloseSignal:
+			return
+		case p := <-s.packets:
+			s.packetCount++
+			latency := r.LatencyFunc(p)
+			deliveryTime := time.Now().Add(latency)
+			s.h.push(packetWithDeliveryTimeAndOrder{
+				Packet:       p,
+				order:        s.packetCount,
+				deliveryTime: deliveryTime,
+			})
+			if nextDelivery.IsZero() || deliveryTime.Before(nextDelivery) {
+				nextDelivery = deliveryTime
+				deliveryTimer.Reset(latency)
+			}
+		case <-deliveryTimer.C:
+			now := time.Now()
+			for len(s.h) > 0 && !s.h[0].deliveryTime.After(now) {
+				p := s.h.pop().Packet
+				r.PerfectRouter.RecvPacket(p)
+			}
+			if len(s.h) > 0 {
+				nextDelivery = s.h[0].deliveryTime
+				deliveryTimer.Reset(nextDelivery.Sub(now))
+			} else {
+				nextDelivery = time.Time{}
 			}
 		}
-	})
+	}
 }
 
 type simpleNodeFirewall struct {
