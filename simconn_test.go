@@ -196,7 +196,13 @@ func TestVariableLatencyRouterRecvPacketReturnsAfterCloseSignal(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		for i := 0; i < cap(router.packets)+1; i++ {
+		// Saturate every shard's input channel; with CloseSignal already
+		// closed, RecvPacket should return promptly instead of blocking.
+		total := 0
+		for _, s := range router.shards {
+			total += cap(s.packets)
+		}
+		for i := 0; i < total+len(router.shards); i++ {
 			router.RecvPacket(&Packet{buf: []byte("dropped")})
 		}
 		close(done)
@@ -214,6 +220,8 @@ func TestLinkDriverRecvPacketReturnsAfterCloseSignal(t *testing.T) {
 		DefaultFlowBucketCount,
 		1500,
 		Mibps,
+		0,     // bufferSize: default
+		false, // noAQM
 		&PerfectRouter{},
 		closeSignal,
 	)
